@@ -1,0 +1,70 @@
+# PG Metadata Exporter — deployment compose file.
+#
+# This file runs PRE-BUILT, PUBLISHED container images. It never builds from
+# source. Each release of this repository pins to a matching image tag via the
+# PGME_VERSION variable in your .env file.
+#
+#   cp .env.example .env
+#   docker compose pull
+#   docker compose up -d
+#
+# Optional local additions (e.g. a monitoring stack, TLS, extra ports) belong in
+# a docker-compose.override.yml — see compose/docker-compose.override.example.yml.
+
+services:
+  backend:
+    image: ${PGME_IMAGE_NAMESPACE:-ghcr.io/flochyeager0912-prog}/pgme-backend:${PGME_VERSION:-1.0.0}
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Fixed inside the container — do not override these in .env.
+      PGME_BACKEND_HOST: 0.0.0.0
+      PGME_BACKEND_PORT: "8100"
+      PGME_DATA_DIR: /data
+    volumes:
+      # App-owned control store (install id, admin settings, license, scrubbed
+      # telemetry buffer). Never customer data. This is the only thing to back up.
+      - pgme_data:/data
+    # On Linux, "localhost" inside a container resolves to the container's own
+    # loopback, not the host. These mappings let the connect form reach a
+    # PostgreSQL running on the Docker host using either "localhost" or
+    # "host.docker.internal".
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      - "localhost:host-gateway"
+    ports:
+      - "${PGME_BACKEND_PORT:-8100}:8100"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python -c "import urllib.request,sys;
+          sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8100/health').status==200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  frontend:
+    image: ${PGME_IMAGE_NAMESPACE:-ghcr.io/flochyeager0912-prog}/pgme-frontend:${PGME_VERSION:-1.0.0}
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${PGME_FRONTEND_PORT:-5174}:80"
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+
+volumes:
+  pgme_data:

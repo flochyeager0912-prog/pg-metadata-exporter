@@ -1,0 +1,58 @@
+# Optional local overrides for PG Metadata Exporter.
+#
+# Docker Compose automatically merges a file named `docker-compose.override.yml`
+# in the repository root on top of `docker-compose.yml`. To use this example:
+#
+#   cp compose/docker-compose.override.example.yml docker-compose.override.yml
+#   # edit as needed, then:
+#   docker compose up -d
+#
+# The examples below are commented out. Uncomment only what you need. This file
+# never builds from source — it only adjusts how the published images run and
+# adds standard third-party images.
+
+services:
+  # ── Example: bind the UI to a specific host interface only ─────────────────
+  # frontend:
+  #   ports:
+  #     - "127.0.0.1:5174:80"
+
+  # ── Example: raise backend resource limits for very large catalogs ─────────
+  # backend:
+  #   deploy:
+  #     resources:
+  #       limits:
+  #         cpus: "2.0"
+  #         memory: 1024M
+
+  # ── Example: local monitoring stack (Prometheus + Grafana) ─────────────────
+  # Scrapes the backend's /metrics endpoint. Grafana ships with no dashboards
+  # provisioned here — add your own, and change the default admin password.
+  #
+  # prometheus:
+  #   image: prom/prometheus:v2.54.1
+  #   volumes:
+  #     - ./compose/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+  #     - prometheus_data:/prometheus
+  #   ports:
+  #     - "9090:9090"
+  #   restart: unless-stopped
+  #
+  # grafana:
+  #   image: grafana/grafana:11.2.0
+  #   depends_on:
+  #     - prometheus
+  #   environment:
+  #     GF_SECURITY_ADMIN_USER: admin
+  #     GF_SECURITY_ADMIN_PASSWORD: change-me
+  #     GF_USERS_ALLOW_SIGN_UP: "false"
+  #   volumes:
+  #     - grafana_data:/var/lib/grafana
+  #   ports:
+  #     - "3000:3000"
+  #   restart: unless-stopped
+
+# Uncomment alongside the monitoring services above.
+# volumes:
+#   prometheus_data:
+#   grafana_data:

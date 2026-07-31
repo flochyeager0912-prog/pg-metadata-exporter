@@ -1,0 +1,24 @@
+# Local environment — never commit real secrets
+.env
+.env.*
+!.env.example
+
+# Local compose overrides
+docker-compose.override.yml
+
+# Local runtime state / backups
+data/
+*.tar.gz
+*.bak
+
+# Logs
+logs/
+*.log
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+desktop.ini
+*~
+.idea/
+.vscode/
