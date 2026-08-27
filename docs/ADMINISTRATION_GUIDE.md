@@ -34,7 +34,9 @@ the [README](../README.md). Everything below is about running the service.
 | Component | Requirement |
 |---|---|
 | Runtime | **Docker Engine 20.10+** and **Docker Compose v2** |
-| Network | Reachability from the containers to your target PostgreSQL |
+| Host OS | **Linux**, or Docker Desktop 4.34+ with host networking enabled — see below |
+| Free host ports | **5174** (UI) and **8100** (API). Fixed in 2.x and not remappable |
+| Network | Reachability from the **host** to your target PostgreSQL |
 | PostgreSQL | **Version 12–16.** Each is exercised against a live server before release |
 | DB privileges | `CONNECT` plus catalog `SELECT`. A read-only role is recommended — see below |
 
@@ -46,6 +48,29 @@ tiny state in a local volume.
 > transactions and does not require a read-only role. Issuing your users a role with `CONNECT` and catalog
 > `SELECT` and nothing more turns that structural property into an enforced one, and it is what a security
 > reviewer will ask for.
+
+### Networking model — read before you deploy
+
+Both services run with **`network_mode: host`**. This is required by the 2.x images rather than a
+preference: the frontend's nginx listens on 5174 and proxies `/api/` to `127.0.0.1:8100`, which only
+resolves when the two share the host's network namespace.
+
+**What you gain.** The backend inherits the host's entire network stack — VPN routes, LAN addresses,
+`localhost`. A database your operators can reach from DBeaver on that machine is reachable from the tool
+using the identical host string, which bridge networking frequently broke across a VPN. It also bypasses
+Docker's published-port DNAT, which Cloudflare WARP and several corporate VPNs reset — a failure that
+surfaced as a bare `ERR_CONNECTION_RESET` on :5174 with no useful log line.
+
+**What it costs you, and what to do about it.**
+
+| Consequence | Operator action |
+|---|---|
+| **No container network isolation.** Both services are reachable on every interface the host listens on | Firewall 5174 and 8100 at the host, or bind a reverse proxy and restrict the app ports to loopback. The compose file cannot do this for you |
+| **Ports are fixed** at 5174 / 8100 | `PGME_FRONTEND_PORT` / `PGME_BACKEND_PORT` are reference values only. Reverse-proxy if you need different ports |
+| **A port conflict is a startup failure**, not something Compose remaps | Check first: `ss -ltnp '( sport = :5174 or sport = :8100 )'` |
+| **`ports:` and `extra_hosts:` no longer apply** | They are absent from the compose file; adding a `ports:` mapping to either service is rejected |
+| **Linux feature** | On macOS/Windows, enable host networking in Docker Desktop 4.34+, or deploy on a Linux host or VM |
+| **Prometheus can't use service DNS** | Scrape `host.docker.internal:8100`, not `backend:8100` — see [Monitoring](#6-monitoring) |
 
 ### Deploy
 
@@ -62,14 +87,17 @@ docker compose up -d
 | Frontend (UI) | http://localhost:5174 |
 | Backend API | http://localhost:8100 |
 
+Both bind on the host directly — these are not published-port mappings.
+
 The control store persists in the `pgme_data` Docker volume, so your license, settings, and install id
 survive container restarts and upgrades.
 
 ### Where to install it
 
 - **Trusted localhost / single workstation** — defaults are fine. No admin token, no allowlist needed.
-- **Shared or network-exposed host** — the defaults are **not** appropriate. Work through
-  [Hardening](#7-hardening-for-a-shared-deployment) before exposing it.
+- **Shared or network-exposed host** — the defaults are **not** appropriate, and host networking means
+  the app is already listening on every interface the machine has. Work through
+  [Hardening](#7-hardening-for-a-shared-deployment) **before** starting it on such a host, not after.
 
 ---
 
@@ -82,15 +110,16 @@ Once the services are running:
    screen and click **Connect**. Credentials are used only to open a live connection pool — they stay in
    memory for the session and are never persisted. (The password may be blank, which supports trust/peer
    authentication.)
-   - Connecting to a database running on the host machine? Use either `localhost` or
-     `host.docker.internal` — the compose file maps **both** to the host gateway, which is why `localhost`
-     works from inside the container on Linux.
+   - **Use the host string any other client on this machine would use** — `localhost` for a local
+     server, the LAN or VPN address for a remote one. Host networking means there is no
+     `host.docker.internal` indirection and no bridge-network translation to reason about.
    - **Test connection** is optional. It reports server version and latency and retains nothing.
 3. **Pick a workspace** from the Workspace Hub:
    - **Data Dictionary Explorer** — browse and export catalog documentation.
    - **Interactive ER Diagram** — visually explore relationships.
+   - **Index Intelligence** — inventory every index, and see which ones are earning their keep.
 
-   The same session is shared across both; switch anytime from the sticky header with no reconnect.
+   The same session is shared across all three; switch anytime from the sticky header with no reconnect.
 4. **Open ⚙ Settings** and do a first-run review:
    - **License** — see your trial status or activate a key (next section).
    - **Privacy & Telemetry** — see exactly what is (and isn't) collected. All outbound telemetry is
@@ -168,8 +197,14 @@ you set the public key your vendor provided, and that the key was issued for it.
 
 ## 4. Updating the Application
 
-Upgrades are **safe and additive**. The app is stateless apart from the control store, and the
-control-store schema migrates automatically on start.
+Upgrades are **safe and additive** within a major version. The app is stateless apart from the control
+store, and the control-store schema migrates automatically on start.
+
+> **Coming from 1.0.0? The tag alone is not enough.** 2.x images will not run under 1.0.0 deployment
+> files — the frontend listens on 5174 instead of 80 and proxies to `127.0.0.1:8100`, which requires host
+> networking. Setting `PGME_VERSION=2.1.0` in a 1.0.0 checkout gives you a UI that never loads. Back up
+> the `pgme_data` volume, confirm 5174 and 8100 are free, `git pull` the new deployment files, merge your
+> `.env`, then pull and recreate. The full checklist is in [UPGRADE.md](UPGRADE.md).
 
 ```bash
 # 1. Set PGME_VERSION in .env to the new release (see the Releases page / CHANGELOG).
@@ -264,6 +299,13 @@ A ready-made local Prometheus + Grafana stack is available as an optional compos
 [`compose/docker-compose.override.example.yml`](../compose/docker-compose.override.example.yml). Change the
 default Grafana password and do not expose it publicly.
 
+> **Scrape target changed in 2.x.** The backend runs with host networking, so it belongs to no Docker
+> network and the Compose service name does not resolve. Point Prometheus at
+> **`host.docker.internal:8100`**, not `backend:8100`, and grant the Prometheus container a
+> `host.docker.internal:host-gateway` entry in `extra_hosts`. The shipped
+> [`compose/prometheus.yml`](../compose/prometheus.yml) already does this. Prometheus and Grafana
+> themselves stay on the ordinary bridge network — only the two app services use host networking.
+
 Slow-request and slow-query thresholds are tunable via `PGME_SLOW_REQUEST_THRESHOLD_S` and
 `PGME_SLOW_QUERY_THRESHOLD_S`.
 
@@ -302,20 +344,34 @@ and [PRIVACY.md](PRIVACY.md).
 The shipped defaults suit a trusted local install. Sharing the URL changes the threat model, and nothing in
 the compose file hardens it for you.
 
-1. **Set `PGME_ADMIN_TOKEN`** to a long random value. Until you do, the license, privacy and diagnostics
+> **Start from the network, because host networking removes the usual first line of defence.** In 1.0.0 a
+> published-port mapping could be narrowed to `127.0.0.1:5174:80`. Under `network_mode: host` there is no
+> mapping to narrow: both services bind directly on the host and answer on every interface it listens on.
+> On a shared or internet-reachable machine, treat this as the first item on the list, not the last.
+
+1. **Restrict who can reach 5174 and 8100 at the host.** Firewall both ports (`ufw`, `nftables`, a cloud
+   security group) and expose only the reverse proxy you terminate TLS on. Verify what is actually
+   listening and from where with `ss -ltnp '( sport = :5174 or sport = :8100 )'`. Do this **before** the
+   first `docker compose up -d` on such a host.
+2. **Set `PGME_ADMIN_TOKEN`** to a long random value. Until you do, the license, privacy and diagnostics
    routes are **unauthenticated** — anyone who can reach the app can remove your license or download a
    diagnostic bundle.
-2. **Set `PGME_CONNECT_ALLOWLIST`** to the hostnames or CIDRs of your database hosts. Until you do, the
+3. **Set `PGME_CONNECT_ALLOWLIST`** to the hostnames or CIDRs of your database hosts. Until you do, the
    backend will dial **any host it can reach** — an open-proxy / SSRF surface. It matches exact hostnames
    or CIDRs; **there is no wildcard or subdomain matching.**
-3. **Pin `PGME_CORS_ORIGINS`** to the exact origin serving the frontend.
-4. **Terminate TLS at a reverse proxy.** The app speaks plain HTTP, and the `Strict-Transport-Security`
+4. **Pin `PGME_CORS_ORIGINS`** to the exact origin serving the frontend.
+5. **Terminate TLS at a reverse proxy.** The app speaks plain HTTP, and the `Strict-Transport-Security`
    header it sets only means anything over HTTPS.
-5. **Tell users to connect with read-only database roles** (see [Installation](#1-installation)).
-6. **Don't expose the optional monitoring override publicly** — it ships Grafana with a default password.
-7. **Enforce per-client rate limits at the proxy.** The built-in limiter reads the socket peer address, so
+6. **Tell users to connect with read-only database roles** (see [Installation](#1-installation)).
+7. **Don't expose the optional monitoring override publicly** — it ships Grafana with a default password.
+8. **Enforce per-client rate limits at the proxy.** The built-in limiter reads the socket peer address, so
    behind a reverse proxy every client shares one bucket. It is also per-process: it does not survive a
    restart or span replicas.
+9. **Decide on the Index Intelligence extension capabilities.** `PGME_INDEX_ALLOW_PGSTATTUPLE` and
+   `PGME_INDEX_ALLOW_AMCHECK` are on by default and let any licensed user run a full-index page scan on
+   demand, one index at a time. They are read-only and never triggered by the findings sweep, but on a
+   busy production primary you may want them `false`. `PGME_INDEX_ALLOW_HYPOPG` plans with `EXPLAIN`
+   only — it never executes the submitted statement — and is cheap to leave on.
 
 ---
 
@@ -336,8 +392,10 @@ recipient. (If `PGME_ADMIN_TOKEN` is set, downloading it requires the `X-PGME-Ad
 
 | Symptom | Cause & fix |
 |---|---|
-| **UI won't load** | `docker compose ps` — is `frontend` up and `backend` healthy? The frontend is health-gated on the backend. Check `docker compose logs backend`. |
-| **Cannot connect to a database** | Verify host/port reachability from the container. For a DB on the host, use `localhost` or `host.docker.internal`. Confirm PostgreSQL listens on the host interface and `pg_hba.conf` permits the connection. If `PGME_CONNECT_ALLOWLIST` is set, the target must match it or you'll get `HOST_NOT_ALLOWED` / 403 — remember there is no wildcard matching. |
+| **UI won't load** | `docker compose ps` — is `frontend` up and `backend` healthy? The frontend is health-gated on the backend. Check `docker compose logs backend`. **If you just moved from 1.0.0 by editing `PGME_VERSION` alone, this is the expected symptom** — take the 2.x deployment files too ([UPGRADE.md](UPGRADE.md)). |
+| **A container exits at startup: "address already in use"** | Under host networking the services bind 5174 / 8100 on the host, and those ports are fixed. `ss -ltnp '( sport = :5174 or sport = :8100 )'` to find the holder. Free it, or reverse-proxy around it — the port variables do not relocate anything. |
+| **`network_mode: host` rejected, or unreachable on macOS/Windows** | Host networking is a Linux feature. Enable it in Docker Desktop 4.34+, or deploy on a Linux host or VM. |
+| **Cannot connect to a database** | Use the host string any other client on that machine would use — `host.docker.internal` is no longer needed. Confirm PostgreSQL listens on that interface and `pg_hba.conf` permits the connection. If `PGME_CONNECT_ALLOWLIST` is set, the target must match it or you'll get `HOST_NOT_ALLOWED` / 403 — remember there is no wildcard matching. |
 | **429 Too many requests** | The per-IP connection rate limit (`PGME_RATE_LIMIT_PER_MIN`) tripped. Raise it, or set `0` to disable. Behind a reverse proxy all clients share one bucket — limit at the proxy instead. |
 | **"Session expired" after inactivity** | Idle sessions are reaped after `PGME_SESSION_IDLE_TIMEOUT` seconds (default 1800), and pools do not survive a restart. Just reconnect. |
 | **License shows "invalid"** | The key doesn't verify against `PGME_LICENSE_PUBLIC_KEY`. Confirm the public key your vendor provided is set. |
@@ -345,7 +403,9 @@ recipient. (If `PGME_ADMIN_TOKEN` is set, downloading it requires the `X-PGME-Ad
 | **Settings changes rejected with 401** | `PGME_ADMIN_TOKEN` is set. Enter the token in the bar at the top of Settings. |
 | **Updates say "not configured"** | Set `PGME_UPDATE_ENDPOINT`, and ensure the `update_checks` privacy toggle is on. |
 | **Queries time out on large catalogs** | Raise `PGME_STATEMENT_TIMEOUT_MS` and/or `PGME_POOL_COMMAND_TIMEOUT`. |
-| **An export times out** | The bundled proxy caps proxied requests at 300 s. Export a narrower scope (prefer *Base tables only*). |
+| **An export times out, or returns 502/503/504** | The bundled proxy caps a request at 1800 s (raised from 300 s in 1.0.0), and the UI now renders these as a readable message instead of hanging. Narrow the scope: in the Export Workstation, switching off the Statistics / Indexes / Constraints / Partitioning / Dependencies sections skips their catalog queries entirely. |
+| **An Index Intelligence capability reads "unavailable"** | `hypopg`, `pgstattuple` and `amcheck` each need that extension on the *target* database; the workspace carries on without it. If the extension is present, check the matching `PGME_INDEX_ALLOW_*` is not `false` — a configuration-disabled capability returns `403 CAPABILITY_DISABLED`. |
+| **"Unused index" findings show low confidence** | The observation window from `pg_stat_database.stats_reset` is shorter than `PGME_INDEX_MIN_OBSERVATION_DAYS` (default 7). Also remember index usage is counted **per node** — a replica may depend on an index this node calls unused. |
 | **`501 EXPORT_UNAVAILABLE`** | An optional export format is unavailable in this image build. Use CSV or Markdown, which always work. |
 | **An Indexes or Constraints panel is empty** | Detail sub-queries degrade to empty rather than erroring. Check the log — often a statement timeout on a very large catalog. |
 | **Row counts look wrong** | They are planner estimates, never a `COUNT(*)`. Run `ANALYZE` on the target. |
@@ -370,9 +430,9 @@ most operationally relevant:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `PGME_VERSION` | `1.0.0` | Image tag to run — the release version |
+| `PGME_VERSION` | `2.1.0` | Image tag to run — the release version |
 | `PGME_IMAGE_NAMESPACE` | `ghcr.io/flochyeager0912-prog` | Registry namespace for the images |
-| `PGME_FRONTEND_PORT` / `PGME_BACKEND_PORT` | `5174` / `8100` | Published host ports |
+| `PGME_FRONTEND_PORT` / `PGME_BACKEND_PORT` | `5174` / `8100` | **Fixed in 2.x** under host networking. Reference values only — setting them does not move the ports |
 | `PGME_POOL_MIN_SIZE` / `PGME_POOL_MAX_SIZE` | `1` / `5` | Per-connection pool sizing |
 | `PGME_POOL_COMMAND_TIMEOUT` | `120` | Pool command timeout (seconds) |
 | `PGME_STATEMENT_TIMEOUT_MS` | `15000` | Per-statement safety timeout (**milliseconds**) |
@@ -390,6 +450,13 @@ most operationally relevant:
 | `PGME_UPDATE_ENDPOINT` | *(empty)* | Version/update check source (inert until set) |
 | `PGME_TELEMETRY_ENDPOINT` | *(empty)* | Telemetry destination (inert until set) |
 | `PGME_SENTRY_DSN` | *(empty)* | Crash reporting, Sentry/GlitchTip (inert until set) |
+| `PGME_INDEX_ALLOW_HYPOPG` | `true` | Index what-if analysis. `EXPLAIN` only — the statement is never executed |
+| `PGME_INDEX_ALLOW_PGSTATTUPLE` | `true` | Exact index bloat on request. **Reads every page of the one index** |
+| `PGME_INDEX_ALLOW_AMCHECK` | `true` | B-tree structural verification of one index. Same per-index cost |
+| `PGME_INDEX_MIN_OBSERVATION_DAYS` | `7` | Statistics window required before "unused index" is actionable rather than low-confidence |
+
+The three `PGME_INDEX_ALLOW_*` capabilities are read-only, on by default, and inert wherever the
+extension is not installed on the target — the workspace works unchanged without any of them.
 
 See [`.env.example`](../.env.example) for the complete list and [TELEMETRY.md](TELEMETRY.md) for details.
 

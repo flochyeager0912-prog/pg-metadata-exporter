@@ -10,13 +10,15 @@
 # The examples below are commented out. Uncomment only what you need. This file
 # never builds from source — it only adjusts how the published images run and
 # adds standard third-party images.
+#
+# ── What you can no longer do here ──────────────────────────────────────────
+# `backend` and `frontend` run with `network_mode: host` (see the comments in
+# docker-compose.yml). A `ports:` mapping on either service is rejected by
+# Compose, so the 1.x example that bound the UI to 127.0.0.1 is gone. To limit
+# who can reach the UI, firewall port 5174 on the host, or bind a reverse proxy
+# to the interface you want and leave 5174 on loopback-only via your firewall.
 
 services:
-  # ── Example: bind the UI to a specific host interface only ─────────────────
-  # frontend:
-  #   ports:
-  #     - "127.0.0.1:5174:80"
-
   # ── Example: raise backend resource limits for very large catalogs ─────────
   # backend:
   #   deploy:
@@ -25,12 +27,29 @@ services:
   #         cpus: "2.0"
   #         memory: 1024M
 
+  # ── Example: turn off an Index Intelligence capability ─────────────────────
+  # Each is read-only and on by default. pgstattuple and amcheck read every page
+  # of the index they are pointed at, so you may prefer them off on a busy
+  # production replica.
+  #
+  # backend:
+  #   environment:
+  #     PGME_INDEX_ALLOW_PGSTATTUPLE: "false"
+  #     PGME_INDEX_ALLOW_AMCHECK: "false"
+
   # ── Example: local monitoring stack (Prometheus + Grafana) ─────────────────
-  # Scrapes the backend's /metrics endpoint. Grafana ships with no dashboards
-  # provisioned here — add your own, and change the default admin password.
+  # These two stay on the default bridge network — only the app services use
+  # host networking. `host.docker.internal:host-gateway` is what lets Prometheus
+  # reach the host-networked backend on 8100; a `backend:8100` service-DNS
+  # target does not resolve, because there is no shared Docker network.
+  #
+  # Grafana ships with no dashboards provisioned here — add your own, and change
+  # the default admin password.
   #
   # prometheus:
   #   image: prom/prometheus:v2.54.1
+  #   extra_hosts:
+  #     - "host.docker.internal:host-gateway"
   #   volumes:
   #     - ./compose/prometheus.yml:/etc/prometheus/prometheus.yml:ro
   #     - prometheus_data:/prometheus

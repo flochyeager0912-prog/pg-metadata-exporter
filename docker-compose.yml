@@ -8,33 +8,68 @@
 #   docker compose pull
 #   docker compose up -d
 #
-# Optional local additions (e.g. a monitoring stack, TLS, extra ports) belong in
-# a docker-compose.override.yml — see compose/docker-compose.override.example.yml.
+# Optional local additions (e.g. a monitoring stack, extra services) belong in a
+# docker-compose.override.yml — see compose/docker-compose.override.example.yml.
+#
+# ── Networking, and why it is what it is ────────────────────────────────────
+# Both services run with `network_mode: host`. This is REQUIRED by the 2.x
+# images and is not a preference:
+#
+#   * The backend inherits the host's full network stack — VPN routes, LAN
+#     addresses and `localhost`. A PostgreSQL you can reach from DBeaver on this
+#     machine is reachable from the tool with the identical host string. Under
+#     bridge networking a VPN-routed or LAN database is frequently unreachable.
+#   * Published-port DNAT is bypassed. Cloudflare WARP and several corporate
+#     VPNs reset Docker's published-port path, which surfaced as a bare
+#     ERR_CONNECTION_RESET in the browser on :5174.
+#   * The frontend image's nginx listens on 5174 directly and proxies /api/ to
+#     127.0.0.1:8100 — the same network namespace as the backend.
+#
+# Consequences to know before you deploy:
+#   * `ports:` and `extra_hosts:` are meaningless here and are intentionally
+#     absent. The services bind on the host itself.
+#   * The ports are FIXED at 5174 (UI) and 8100 (API) in 2.x. PGME_FRONTEND_PORT
+#     and PGME_BACKEND_PORT no longer relocate them — see .env.example.
+#   * `network_mode: host` is a Linux feature. On Docker Desktop for macOS or
+#     Windows it requires the opt-in host-networking support in 4.34+; without
+#     it, use a Linux host or a Linux VM.
+#   * There is no container network isolation. Both services are reachable on
+#     every interface the host listens on — firewall the machine, or bind a
+#     reverse proxy in front of it, before sharing the URL. See
+#     docs/ADMINISTRATION_GUIDE.md#7-hardening-for-a-shared-deployment.
 
 services:
   backend:
-    image: ${PGME_IMAGE_NAMESPACE:-ghcr.io/flochyeager0912-prog}/pgme-backend:${PGME_VERSION:-1.0.0}
+    image: ${PGME_IMAGE_NAMESPACE:-ghcr.io/flochyeager0912-prog}/pgme-backend:${PGME_VERSION:-2.1.0}
     env_file:
       - path: .env
         required: false
     environment:
-      # Fixed inside the container — do not override these in .env.
+      # Fixed inside the container — do not override these in .env. The
+      # frontend's nginx proxies to 127.0.0.1:8100 and cannot be reconfigured
+      # from outside the image.
       PGME_BACKEND_HOST: 0.0.0.0
       PGME_BACKEND_PORT: "8100"
       PGME_DATA_DIR: /data
+      # Keep the version the app reports in lockstep with the image actually
+      # running. Without this the backend falls back to its compiled-in default,
+      # so /health, the pgme_app metric and Settings -> Updates all advertise the
+      # wrong release.
+      PGME_APP_VERSION: "${PGME_VERSION:-2.1.0}"
+      # Index Intelligence optional capabilities — all read-only, all on by
+      # default, each inert when its PostgreSQL extension is absent.
+      #   hypopg       — hypothetical indexes, planned with EXPLAIN only.
+      #   pgstattuple  — exact index bloat; reads every page of one index.
+      #   amcheck      — B-tree structural verification of one index.
+      # pgstattuple and amcheck run per index on request, never across a schema.
+      PGME_INDEX_ALLOW_HYPOPG: "${PGME_INDEX_ALLOW_HYPOPG:-true}"
+      PGME_INDEX_ALLOW_PGSTATTUPLE: "${PGME_INDEX_ALLOW_PGSTATTUPLE:-true}"
+      PGME_INDEX_ALLOW_AMCHECK: "${PGME_INDEX_ALLOW_AMCHECK:-true}"
     volumes:
       # App-owned control store (install id, admin settings, license, scrubbed
       # telemetry buffer). Never customer data. This is the only thing to back up.
       - pgme_data:/data
-    # On Linux, "localhost" inside a container resolves to the container's own
-    # loopback, not the host. These mappings let the connect form reach a
-    # PostgreSQL running on the Docker host using either "localhost" or
-    # "host.docker.internal".
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-      - "localhost:host-gateway"
-    ports:
-      - "${PGME_BACKEND_PORT:-8100}:8100"
+    network_mode: host
     healthcheck:
       test:
         - CMD-SHELL
@@ -53,12 +88,13 @@ services:
           memory: 512M
 
   frontend:
-    image: ${PGME_IMAGE_NAMESPACE:-ghcr.io/flochyeager0912-prog}/pgme-frontend:${PGME_VERSION:-1.0.0}
+    image: ${PGME_IMAGE_NAMESPACE:-ghcr.io/flochyeager0912-prog}/pgme-frontend:${PGME_VERSION:-2.1.0}
     depends_on:
       backend:
         condition: service_healthy
-    ports:
-      - "${PGME_FRONTEND_PORT:-5174}:80"
+    # Same host network namespace as the backend: nginx listens on :5174 and
+    # proxies /api/ to 127.0.0.1:8100.
+    network_mode: host
     restart: unless-stopped
     deploy:
       resources:

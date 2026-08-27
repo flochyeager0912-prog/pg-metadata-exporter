@@ -30,10 +30,23 @@ docker compose logs -f backend
 **UI won't load**
 - `docker compose ps` — the frontend is health-gated on the backend, so it won't serve until the backend
   is healthy. Check `docker compose logs backend`.
+- If you upgraded from 1.0.0 by changing `PGME_VERSION` alone, this is the expected symptom: the 2.x
+  images require the 2.x compose file. `git pull` and recreate — see [UPGRADE.md](UPGRADE.md).
+
+**A container exits at startup with "address already in use"**
+- Under host networking the services bind 5174 and 8100 on the host itself, and those ports are fixed in
+  2.x. `ss -ltnp '( sport = :5174 or sport = :8100 )'` to find the holder. Free the port, or put a
+  reverse proxy in front — `PGME_FRONTEND_PORT` / `PGME_BACKEND_PORT` do not relocate anything.
+
+**`network_mode: host` is rejected, or the UI is unreachable on macOS / Windows**
+- Host networking is a Linux feature. Docker Desktop supports it opt-in from 4.34 — enable it, or run on
+  a Linux host or VM.
 
 **Cannot connect to a database**
-- Verify host/port reachability from the container. For a DB on the host machine, use `localhost` or
-  `host.docker.internal`.
+- Use the host string any other client on this machine would use: `localhost` for a local server, the LAN
+  or VPN address for a remote one. `host.docker.internal` is no longer needed — the backend shares the
+  host's network stack, including VPN routes.
+- Confirm PostgreSQL listens on that interface and `pg_hba.conf` admits the connection.
 - If `PGME_CONNECT_ALLOWLIST` is set, the target host must match it (you'll get `HOST_NOT_ALLOWED` / 403
   otherwise). There is no wildcard matching.
 
@@ -57,8 +70,24 @@ docker compose logs -f backend
 **Queries time out on large catalogs**
 - Raise `PGME_STATEMENT_TIMEOUT_MS` and/or `PGME_POOL_COMMAND_TIMEOUT`.
 
-**An export times out**
-- Proxied requests are capped at 300 s. Export a narrower scope (prefer *Base tables only*).
+**An export times out, or returns 502 / 503 / 504**
+- The bundled proxy caps a request at 1800 s (raised from 300 s in 1.0.0). The UI now renders these as a
+  readable message rather than hanging on the nginx HTML error page.
+- Export a narrower scope. In the Export Workstation, switching off the Statistics / Indexes /
+  Constraints / Partitioning / Dependencies sections skips their catalog queries entirely — a
+  columns-only export costs two queries in total.
+
+**An Index Intelligence capability shows as unavailable**
+- `hypopg`, `pgstattuple` and `amcheck` each require that extension on the *target* database. The
+  workspace reports the capability unavailable and carries on without it; everything else works.
+- If the extension is installed, check that `PGME_INDEX_ALLOW_HYPOPG` / `_PGSTATTUPLE` / `_AMCHECK` are
+  not set to `false`. A capability disabled by configuration returns `403 CAPABILITY_DISABLED`.
+
+**"Unused index" findings show low confidence**
+- The observation window from `pg_stat_database.stats_reset` is shorter than
+  `PGME_INDEX_MIN_OBSERVATION_DAYS` (default 7). Statistics were reset recently, or the server has not
+  been up long. Note also that index usage is counted per node — a replica may be using an index this
+  node reports as unused.
 
 **Row counts look wrong**
 - They are planner estimates, never a `COUNT(*)`. Run `ANALYZE` on the target database.
